@@ -157,6 +157,12 @@ cmd_start() {
     esac
   fi
 
+  # Legacy compatibility: ROUTER=true implies router provider if provider not explicitly set
+  if [ "$ROUTER" = "true" ] && [ -z "$PROVIDER" ] && [ -z "$SHANNON_AI_PROVIDER" ]; then
+    export SHANNON_AI_PROVIDER="router"
+    FORCE_WORKER_REFRESH="true"
+  fi
+
   SELECTED_PROVIDER="${SHANNON_AI_PROVIDER:-claude}"
   if [ -n "$SHANNON_AI_PROVIDER" ]; then
     FORCE_WORKER_REFRESH="true"
@@ -252,6 +258,16 @@ cmd_start() {
 
   # Handle ROUTER flag - start claude-code-router for multi-model support
   if [ "$ROUTER" = "true" ]; then
+    # Ensure router model target is always present for worker preflight checks
+    if [ -z "$ROUTER_DEFAULT" ]; then
+      if [ -n "$OPENROUTER_API_KEY" ] && [ -z "$OPENAI_API_KEY" ]; then
+        export ROUTER_DEFAULT="openrouter,google/gemini-3-flash-preview"
+      else
+        export ROUTER_DEFAULT="openai,gpt-5.2"
+      fi
+      echo "ROUTER_DEFAULT not set; defaulting to $ROUTER_DEFAULT"
+    fi
+
     # Check if router is already running
     if docker compose -f "$COMPOSE_FILE" $COMPOSE_OVERRIDE --profile router ps router 2>/dev/null | grep -q "running"; then
       echo "Router already running, skipping startup..."
