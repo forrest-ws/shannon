@@ -14,17 +14,21 @@
  * Checks run sequentially, cheapest first:
  * 1. Repository path exists and contains .git
  * 2. Config file parses and validates (if provided)
- * 3. Credentials validate via Claude Agent SDK query (API key, OAuth, Bedrock, Vertex AI, or router mode)
+ * 3. Credentials validate using the selected AI provider executor configuration
  */
 
 import fs from 'fs/promises';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import type { SDKAssistantMessageError } from '@anthropic-ai/claude-agent-sdk';
+import OpenAI from 'openai';
 import { PentestError, isRetryableError } from './error-handling.js';
 import { ErrorCode } from '../types/errors.js';
 import { type Result, ok, err } from '../types/result.js';
 import { parseConfig } from '../config-parser.js';
 import { resolveModel } from '../ai/models.js';
+import { getExecutor } from '../ai/executors/registry.js';
+import { resolveOpenAiModel } from '../ai/executors/openai-models.js';
+import { resolveAiProvider } from '../ai/executors/provider-selection.js';
 import type { ActivityLogger } from '../types/activity-logger.js';
 
 // === Repository Validation ===
@@ -125,7 +129,8 @@ async function validateConfig(
 /** Map SDK error type to a human-readable preflight PentestError. */
 function classifySdkError(
   sdkError: SDKAssistantMessageError,
-  authType: string
+  authType: string,
+  providerDisplayName: string
 ): Result<void, PentestError> {
   switch (sdkError) {
     case 'authentication_failed':
@@ -135,17 +140,17 @@ function classifySdkError(
       ));
     case 'billing_error':
       return err(new PentestError(
-        `Anthropic account has a billing issue. Add credits or check your billing dashboard.`,
+        `${providerDisplayName} account has a billing issue. Add credits or check your billing dashboard.`,
         'billing', true, { authType, sdkError }, ErrorCode.BILLING_ERROR
       ));
     case 'rate_limit':
       return err(new PentestError(
-        `Anthropic rate limit or spending cap reached. Wait a few minutes and try again.`,
+        `${providerDisplayName} rate limit or spending cap reached. Wait a few minutes and try again.`,
         'billing', true, { authType, sdkError }, ErrorCode.BILLING_ERROR
       ));
     case 'server_error':
       return err(new PentestError(
-        `Anthropic API is temporarily unavailable. Try again shortly.`,
+        `${providerDisplayName} API is temporarily unavailable. Try again shortly.`,
         'network', true, { authType, sdkError }
       ));
     default:
@@ -156,17 +161,124 @@ function classifySdkError(
   }
 }
 
-/** Validate credentials via a minimal Claude Agent SDK query. */
+function getProviderDisplayName(provider: 'claude' | 'router' | 'openai'): string {
+  if (provider === 'router') {
+    return 'Router';
+  }
+  if (provider === 'openai') {
+    return 'OpenAI';
+  }
+
+  return 'Anthropic';
+}
+
+async function validateOpenAiCredentials(
+  logger: ActivityLogger
+): Promise<Result<void, PentestError>> {
+  if (!process.env.OPENAI_API_KEY) {
+    return err(
+      new PentestError(
+        'OpenAI provider requires OPENAI_API_KEY in .env.',
+        'config',
+        false,
+        {},
+        ErrorCode.AUTH_FAILED
+      )
+    );
+  }
+
+  const model = resolveOpenAiModel('small');
+  logger.info(`Validating OpenAI API key via ${model}...`);
+
+  try {
+    const baseUrl = process.env.OPENAI_BASE_URL;
+    const client = baseUrl
+      ? new OpenAI({ apiKey: process.env.OPENAI_API_KEY, baseURL: baseUrl })
+      : new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+
+    await client.chat.completions.create({
+      model,
+      messages: [{ role: 'user', content: 'hi' }],
+      max_completion_tokens: 16,
+    });
+
+    logger.info('OpenAI credentials OK');
+    return ok(undefined);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const retryable = isRetryableError(error instanceof Error ? error : new Error(message));
+
+    return err(
+      new PentestError(
+        retryable
+          ? 'Failed to reach OpenAI API. Check your network connection.'
+          : `OpenAI API key validation failed: ${message}`,
+        retryable ? 'network' : 'config',
+        retryable,
+        {},
+        retryable ? undefined : ErrorCode.AUTH_FAILED
+      )
+    );
+  }
+}
+
+/** Validate credentials using selected provider configuration. */
 async function validateCredentials(
   logger: ActivityLogger
 ): Promise<Result<void, PentestError>> {
-  // 1. Router mode — can't validate provider keys, just warn
-  if (process.env.ANTHROPIC_BASE_URL) {
-    logger.warn('Router mode detected — skipping API credential validation');
+  const provider = resolveAiProvider();
+  logger.info(`Selected AI provider: ${provider}`);
+  const executor = getExecutor(provider);
+  if (!executor.capabilities.pipelineReady) {
+    return err(
+      new PentestError(
+        `Selected AI provider "${provider}" is scaffolded but not pipeline-ready yet (missing full MCP tool-call integration).`,
+        'config',
+        false,
+        { provider, capabilities: executor.capabilities },
+        ErrorCode.CONFIG_VALIDATION_FAILED
+      )
+    );
+  }
+
+  // 1. OpenAI mode — validate native OpenAI credentials
+  if (provider === 'openai') {
+    return validateOpenAiCredentials(logger);
+  }
+
+  // 2. Router mode — validate router configuration, but skip provider-key validation
+  if (provider === 'router') {
+    if (!process.env.ANTHROPIC_BASE_URL) {
+      return err(
+        new PentestError(
+          'Router provider selected but ANTHROPIC_BASE_URL is missing. Set ROUTER=true or configure ANTHROPIC_BASE_URL manually.',
+          'config',
+          false,
+          {},
+          ErrorCode.AUTH_FAILED
+        )
+      );
+    }
+
+    if (!process.env.ROUTER_DEFAULT) {
+      return err(
+        new PentestError(
+          'Router provider selected but ROUTER_DEFAULT is missing. Set ROUTER_DEFAULT in .env (format: provider,model).',
+          'config',
+          false,
+          {},
+          ErrorCode.AUTH_FAILED
+        )
+      );
+    }
+
+    logger.warn('Router provider detected — skipping direct provider credential validation');
     return ok(undefined);
   }
 
-  // 2. Bedrock mode — validate required AWS credentials are present
+  const providerDisplayName = getProviderDisplayName(provider);
+
+  // 3. Bedrock mode — validate required AWS credentials are present
   if (process.env.CLAUDE_CODE_USE_BEDROCK === '1') {
     const required = ['AWS_REGION', 'AWS_BEARER_TOKEN_BEDROCK', 'ANTHROPIC_SMALL_MODEL', 'ANTHROPIC_MEDIUM_MODEL', 'ANTHROPIC_LARGE_MODEL'];
     const missing = required.filter(v => !process.env[v]);
@@ -185,7 +297,7 @@ async function validateCredentials(
     return ok(undefined);
   }
 
-  // 3. Vertex AI mode — validate required GCP credentials are present
+  // 4. Vertex AI mode — validate required GCP credentials are present
   if (process.env.CLAUDE_CODE_USE_VERTEX === '1') {
     const required = ['CLOUD_ML_REGION', 'ANTHROPIC_VERTEX_PROJECT_ID', 'ANTHROPIC_SMALL_MODEL', 'ANTHROPIC_MEDIUM_MODEL', 'ANTHROPIC_LARGE_MODEL'];
     const missing = required.filter(v => !process.env[v]);
@@ -230,7 +342,7 @@ async function validateCredentials(
     return ok(undefined);
   }
 
-  // 4. Check that at least one credential is present
+  // 5. Check that at least one credential is present
   if (!process.env.ANTHROPIC_API_KEY && !process.env.CLAUDE_CODE_OAUTH_TOKEN) {
     return err(
       new PentestError(
@@ -243,14 +355,14 @@ async function validateCredentials(
     );
   }
 
-  // 5. Validate via SDK query
+  // 6. Validate via SDK query
   const authType = process.env.CLAUDE_CODE_OAUTH_TOKEN ? 'OAuth token' : 'API key';
   logger.info(`Validating ${authType} via SDK...`);
 
   try {
     for await (const message of query({ prompt: 'hi', options: { model: resolveModel('small'), maxTurns: 1 } })) {
       if (message.type === 'assistant' && message.error) {
-        return classifySdkError(message.error, authType);
+        return classifySdkError(message.error, authType, providerDisplayName);
       }
       if (message.type === 'result') {
         break;
@@ -266,7 +378,7 @@ async function validateCredentials(
     return err(
       new PentestError(
         retryable
-          ? `Failed to reach Anthropic API. Check your network connection.`
+          ? `Failed to reach ${providerDisplayName} API. Check your network connection.`
           : `${authType} validation failed: ${message}`,
         retryable ? 'network' : 'config',
         retryable,
@@ -284,7 +396,7 @@ async function validateCredentials(
  *
  * 1. Repository path exists and contains .git
  * 2. Config file parses and validates (if configPath provided)
- * 3. Credentials validate (API key, OAuth, or router mode)
+ * 3. Credentials/config validate for the selected provider executor
  *
  * Returns on first failure.
  */

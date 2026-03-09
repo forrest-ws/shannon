@@ -111,6 +111,7 @@ Shannon is available in two editions:
   - **Claude Code OAuth token**
   - **AWS Bedrock** - Route through Amazon Bedrock with AWS credentials (see [AWS Bedrock](#aws-bedrock))
   - **Google Vertex AI** - Route through Google Cloud Vertex AI (see [Google Vertex AI](#google-vertex-ai))
+  - **[EXPERIMENTAL] OpenAI executor** - runs through provider-specific native executor wiring
   - **[EXPERIMENTAL - UNSUPPORTED] Alternative providers via Router Mode** - OpenAI or Google Gemini via OpenRouter (see [Router Mode](#experimental---unsupported-router-mode-alternative-providers))
 
 ### Quick Start
@@ -125,11 +126,13 @@ cd shannon
 # Option A: Export environment variables
 export ANTHROPIC_API_KEY="your-api-key"              # or CLAUDE_CODE_OAUTH_TOKEN
 export CLAUDE_CODE_MAX_OUTPUT_TOKENS=64000           # recommended
+export SHANNON_AI_PROVIDER=claude                    # or router / openai
 
 # Option B: Create a .env file
 cat > .env << 'EOF'
 ANTHROPIC_API_KEY=your-api-key
 CLAUDE_CODE_MAX_OUTPUT_TOKENS=64000
+SHANNON_AI_PROVIDER=claude
 EOF
 
 # 3. Run a pentest
@@ -432,14 +435,17 @@ OPENAI_API_KEY=sk-...
 # OR
 OPENROUTER_API_KEY=sk-or-...
 
+# Select router executor
+SHANNON_AI_PROVIDER=router
+
 # Set default model:
 ROUTER_DEFAULT=openai,gpt-5.2  # provider,model format
 ```
 
-2. Run with `ROUTER=true`:
+2. Run with router provider selected:
 
 ```bash
-./shannon start URL=https://example.com REPO=repo-name ROUTER=true
+./shannon start URL=https://example.com REPO=repo-name PROVIDER=router
 ```
 
 #### Experimental Models
@@ -452,6 +458,26 @@ ROUTER_DEFAULT=openai,gpt-5.2  # provider,model format
 #### Disclaimer
 
 This feature is experimental and unsupported. Output quality depends heavily on the model. Shannon is built on top of the Anthropic Agent SDK and is optimized and primarily tested with Anthropic Claude models. Alternative providers may produce inconsistent results (including failing early phases like Recon) depending on the model and routing setup.
+
+### [EXPERIMENTAL] OpenAI Executor
+
+Shannon includes a native OpenAI executor with provider selection wiring and pipeline-compatible tool execution:
+
+```bash
+SHANNON_AI_PROVIDER=openai
+OPENAI_API_KEY=sk-...
+OPENAI_BASE_URL=https://api.openai.com/v1   # optional
+OPENAI_SMALL_MODEL=gpt-5-mini
+OPENAI_MEDIUM_MODEL=gpt-5.2
+OPENAI_LARGE_MODEL=gpt-5.2
+```
+
+Current status:
+
+- Executor registration and provider routing are implemented.
+- Capability contracts are implemented.
+- Pipeline execution is enabled for the OpenAI executor.
+- This path uses a native OpenAI chat tool loop (no Claude SDK bridge).
 
 ### Output and Results
 

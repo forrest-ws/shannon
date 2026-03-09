@@ -46,6 +46,12 @@ export interface ClaudePromptResult {
   retryable?: boolean | undefined;
 }
 
+export interface ClaudeExecutorRunOptions {
+  modelOverride?: string;
+  envOverrides?: Record<string, string>;
+  executorLabel?: string;
+}
+
 interface StdioMcpServer {
   type: 'stdio';
   command: string;
@@ -204,7 +210,8 @@ export async function runClaudePrompt(
   agentName: string | null = null,
   auditSession: AuditSession | null = null,
   logger: ActivityLogger,
-  modelTier: ModelTier = 'medium'
+  modelTier: ModelTier = 'medium',
+  runOptions: ClaudeExecutorRunOptions = {}
 ): Promise<ClaudePromptResult> {
   // 1. Initialize timing and prompt
   const timer = new Timer(`agent-${description.toLowerCase().replace(/\s+/g, '-')}`);
@@ -218,7 +225,8 @@ export async function runClaudePrompt(
   );
   const auditLogger = createAuditLogger(auditSession);
 
-  logger.info(`Running Claude Code: ${description}...`);
+  const executorLabel = runOptions.executorLabel || 'Claude Code';
+  logger.info(`Running ${executorLabel}: ${description}...`);
 
   // 3. Configure MCP servers
   const mcpServers = buildMcpServers(sourceDir, agentName, logger);
@@ -242,16 +250,22 @@ export async function runClaudePrompt(
     'ANTHROPIC_SMALL_MODEL',
     'ANTHROPIC_MEDIUM_MODEL',
     'ANTHROPIC_LARGE_MODEL',
+    'ROUTER_DEFAULT',
   ];
   for (const name of passthroughVars) {
     if (process.env[name]) {
       sdkEnv[name] = process.env[name]!;
     }
   }
+  if (runOptions.envOverrides) {
+    for (const [key, value] of Object.entries(runOptions.envOverrides)) {
+      sdkEnv[key] = value;
+    }
+  }
 
   // 5. Configure SDK options
   const options = {
-    model: resolveModel(modelTier),
+    model: runOptions.modelOverride || resolveModel(modelTier),
     maxTurns: 10_000,
     cwd: sourceDir,
     permissionMode: 'bypassPermissions' as const,
