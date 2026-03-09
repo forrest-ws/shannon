@@ -51,6 +51,7 @@ Options for 'start':
   CONFIG=<path>          Configuration file (YAML)
   OUTPUT=<path>          Output directory for reports (default: ./audit-logs/)
   WORKSPACE=<name>       Named workspace (auto-resumes if exists, creates if new)
+  PROVIDER=<name>        AI executor provider: claude | router | openai
   PIPELINE_TESTING=true  Use minimal prompts for fast testing
   ROUTER=true            Route requests through claude-code-router (multi-model support)
 
@@ -84,6 +85,7 @@ parse_args() {
       REBUILD=*) REBUILD="${arg#REBUILD=}" ;;
       ROUTER=*) ROUTER="${arg#ROUTER=}" ;;
       WORKSPACE=*) WORKSPACE="${arg#WORKSPACE=}" ;;
+      PROVIDER=*) PROVIDER="${arg#PROVIDER=}" ;;
     esac
   done
 }
@@ -96,10 +98,9 @@ is_temporal_ready() {
 
 # Ensure containers are running with correct mounts
 ensure_containers() {
-  # If custom OUTPUT_DIR is set, always refresh worker to ensure correct volume mount
-  # Docker compose will only recreate if the mount actually changed
-  if [ -n "$OUTPUT_DIR" ]; then
-    echo "Ensuring worker has correct output mount..."
+  # If output mount or runtime provider changed, refresh worker config.
+  if [ -n "$OUTPUT_DIR" ] || [ "$FORCE_WORKER_REFRESH" = "true" ]; then
+    echo "Ensuring worker has current runtime configuration..."
     docker compose -f "$COMPOSE_FILE" $COMPOSE_OVERRIDE up -d worker 2>/dev/null || true
   fi
 
@@ -142,8 +143,37 @@ cmd_start() {
     exit 1
   fi
 
-  # Check for API key (Bedrock and router modes can bypass this)
-  if [ -z "$ANTHROPIC_API_KEY" ] && [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+  # Resolve provider override from CLI
+  if [ -n "$PROVIDER" ]; then
+    case "$PROVIDER" in
+      claude|router|openai)
+        export SHANNON_AI_PROVIDER="$PROVIDER"
+        FORCE_WORKER_REFRESH="true"
+        ;;
+      *)
+        echo "ERROR: PROVIDER must be 'claude', 'router', or 'openai'"
+        exit 1
+        ;;
+    esac
+  fi
+
+  SELECTED_PROVIDER="${SHANNON_AI_PROVIDER:-claude}"
+  if [ -n "$SHANNON_AI_PROVIDER" ]; then
+    FORCE_WORKER_REFRESH="true"
+  fi
+  if [ "$SELECTED_PROVIDER" = "router" ]; then
+    ROUTER="true"
+  fi
+
+  # OpenAI provider uses native OpenAI credentials only
+  if [ "$SELECTED_PROVIDER" = "openai" ]; then
+    if [ -z "$OPENAI_API_KEY" ]; then
+      echo "ERROR: OpenAI provider requires OPENAI_API_KEY in .env"
+      exit 1
+    fi
+
+  # Anthropic-derived providers use Anthropic/Bedrock/Vertex/router auth paths
+  elif [ -z "$ANTHROPIC_API_KEY" ] && [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
     if [ "$CLAUDE_CODE_USE_BEDROCK" = "1" ]; then
       # Bedrock mode — validate required AWS credentials
       MISSING=""
@@ -180,14 +210,15 @@ cmd_start() {
         echo "       Download a key from the GCP Console (IAM > Service Accounts > Keys)"
         exit 1
       fi
-    elif [ "$ROUTER" = "true" ] && { [ -n "$OPENAI_API_KEY" ] || [ -n "$OPENROUTER_API_KEY" ]; }; then
+    elif [ "$SELECTED_PROVIDER" = "router" ] && { [ -n "$OPENAI_API_KEY" ] || [ -n "$OPENROUTER_API_KEY" ]; }; then
       # Router mode with alternative provider - set a placeholder for SDK init
       export ANTHROPIC_API_KEY="router-mode"
     else
       echo "ERROR: Set ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN in .env"
       echo "       (or use CLAUDE_CODE_USE_BEDROCK=1 for AWS Bedrock,"
       echo "        CLAUDE_CODE_USE_VERTEX=1 for Google Vertex AI,"
-      echo "        or ROUTER=true with OPENAI_API_KEY or OPENROUTER_API_KEY)"
+      echo "        SHANNON_AI_PROVIDER=router with OPENAI_API_KEY or OPENROUTER_API_KEY,"
+      echo "        or SHANNON_AI_PROVIDER=openai with OPENAI_API_KEY)"
       exit 1
     fi
   fi

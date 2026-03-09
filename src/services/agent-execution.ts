@@ -12,7 +12,7 @@
  * - Load prompt template using AGENTS[agentName].promptTemplate
  * - Create git checkpoint
  * - Start audit logging
- * - Invoke Claude SDK via runClaudePrompt
+ * - Invoke selected AI executor via executor registry
  * - Spending cap check using isSpendingCapBehavior
  * - Handle failure (rollback, audit)
  * - Validate output using AGENTS[agentName].deliverableFilename
@@ -29,10 +29,10 @@ import { isSpendingCapBehavior } from '../utils/billing-detection.js';
 import { AGENTS } from '../session-manager.js';
 import { loadPrompt } from './prompt-manager.js';
 import {
-  runClaudePrompt,
   validateAgentOutput,
   type ClaudePromptResult,
 } from '../ai/claude-executor.js';
+import { getSelectedExecutor } from '../ai/executors/registry.js';
 import {
   createGitCheckpoint,
   commitGitSuccess,
@@ -129,7 +129,22 @@ export class AgentExecutionService {
       );
     }
 
-    // 3. Create git checkpoint before execution
+    // 3. Resolve executor and validate capability support
+    const executor = getSelectedExecutor();
+    logger.info(`Using AI executor: ${executor.provider}`);
+    if (!executor.capabilities.pipelineReady) {
+      return err(
+        new PentestError(
+          `Selected AI executor "${executor.provider}" is scaffolded but not pipeline-ready yet (missing full MCP tool-call integration).`,
+          'config',
+          false,
+          { provider: executor.provider, capabilities: executor.capabilities },
+          ErrorCode.CONFIG_VALIDATION_FAILED
+        )
+      );
+    }
+
+    // 4. Create git checkpoint before execution
     try {
       await createGitCheckpoint(repoPath, agentName, attemptNumber, logger);
     } catch (error) {
@@ -145,22 +160,24 @@ export class AgentExecutionService {
       );
     }
 
-    // 4. Start audit logging
+    // 5. Start audit logging
     await auditSession.startAgent(agentName, prompt, attemptNumber);
 
-    // 5. Execute agent
-    const result: ClaudePromptResult = await runClaudePrompt(
+    // 6. Execute agent using selected provider executor
+    const executorInput = {
       prompt,
-      repoPath,
-      '', // context
-      agentName, // description
+      sourceDir: repoPath,
+      context: '',
+      description: agentName,
       agentName,
       auditSession,
       logger,
-      AGENTS[agentName].modelTier
-    );
+      ...(AGENTS[agentName].modelTier && { modelTier: AGENTS[agentName].modelTier }),
+    };
 
-    // 6. Spending cap check - defense-in-depth
+    const result: ClaudePromptResult = await executor.runPrompt(executorInput);
+
+    // 7. Spending cap check - defense-in-depth
     if (result.success && (result.turns ?? 0) <= 2 && (result.cost || 0) === 0) {
       const resultText = result.result || '';
       if (isSpendingCapBehavior(result.turns ?? 0, result.cost || 0, resultText)) {
@@ -176,7 +193,7 @@ export class AgentExecutionService {
       }
     }
 
-    // 7. Handle execution failure
+    // 8. Handle execution failure
     if (!result.success) {
       return this.failAgent(agentName, repoPath, auditSession, logger, {
         attemptNumber, result,
@@ -189,7 +206,7 @@ export class AgentExecutionService {
       });
     }
 
-    // 8. Validate output
+    // 9. Validate output
     const validationPassed = await validateAgentOutput(result, agentName, repoPath, logger);
     if (!validationPassed) {
       return this.failAgent(agentName, repoPath, auditSession, logger, {
@@ -203,7 +220,7 @@ export class AgentExecutionService {
       });
     }
 
-    // 9. Success - commit deliverables, then capture checkpoint hash
+    // 10. Success - commit deliverables, then capture checkpoint hash
     await commitGitSuccess(repoPath, agentName, logger);
     const commitHash = await getGitCommitHash(repoPath);
 

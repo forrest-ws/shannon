@@ -120,6 +120,18 @@ async function processIncludes(content: string, baseDir: string): Promise<string
   return content;
 }
 
+function shouldUseMcpToolPrefixForPrompts(): boolean {
+  return process.env.SHANNON_AI_PROVIDER?.trim().toLowerCase() === 'openai';
+}
+
+function formatMcpServerForPrompt(serverName: string): string {
+  if (!shouldUseMcpToolPrefixForPrompts()) {
+    return serverName;
+  }
+
+  return `mcp__${serverName}`;
+}
+
 // Pure function: Variable interpolation
 async function interpolateVariables(
   template: string,
@@ -236,10 +248,10 @@ export async function loadPrompt(
 
     const mcpServer = MCP_AGENT_MAPPING[promptName as keyof typeof MCP_AGENT_MAPPING];
     if (mcpServer) {
-      enhancedVariables.MCP_SERVER = mcpServer;
+      enhancedVariables.MCP_SERVER = formatMcpServerForPrompt(mcpServer);
       logger.info(`Assigned ${promptName} -> ${enhancedVariables.MCP_SERVER}`);
     } else {
-      enhancedVariables.MCP_SERVER = 'playwright-agent1';
+      enhancedVariables.MCP_SERVER = formatMcpServerForPrompt('playwright-agent1');
       logger.warn(`Unknown agent ${promptName}, using fallback -> ${enhancedVariables.MCP_SERVER}`);
     }
 
